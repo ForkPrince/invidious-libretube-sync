@@ -1,11 +1,11 @@
 FROM golang:1.24-alpine AS build
 
-WORKDIR /src
+WORKDIR /app
 
 COPY go.mod ./
-COPY *.go ./
+COPY src ./src
 
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /invidious-libretube-sync . && mkdir -p /data
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /invidious-libretube-sync ./src && mkdir -p /data
 
 FROM scratch
 

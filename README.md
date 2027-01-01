@@ -37,8 +37,8 @@ docker compose up -d --build
 Or directly:
 
 ```sh
-INVIDIOUS_URL=https://invidious.example.com go run .
-# or: go build -o invidious-libretube-sync . && INVIDIOUS_URL=... ./invidious-libretube-sync
+INVIDIOUS_URL=https://invidious.example.com go run ./src
+# or: go build -o invidious-libretube-sync ./src && INVIDIOUS_URL=... ./invidious-libretube-sync
 ```
 
 Put it behind HTTPS. Your existing reverse proxy is fine.
