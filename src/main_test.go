@@ -15,6 +15,7 @@ import (
 const (
 	channelA = "UCaaaaaaaaaaaaaaaaaaaaaa"
 	channelB = "UCbbbbbbbbbbbbbbbbbbbbbb"
+	channelC = "UCcccccccccccccccccccccc"
 	videoA   = "aaaaaaaaaaa"
 	videoB   = "bbbbbbbbbbb"
 	videoC   = "ccccccccccc"
@@ -32,6 +33,7 @@ type fakePlaylist struct {
 type fakeInvidious struct {
 	mu            sync.Mutex
 	subscriptions map[string]string
+	channelTable  map[string]bool
 	playlists     map[string]*fakePlaylist
 	bookmarked    map[string]bool
 	history       []string
@@ -40,7 +42,8 @@ type fakeInvidious struct {
 
 func newFakeInvidious() *fakeInvidious {
 	return &fakeInvidious{
-		subscriptions: map[string]string{channelA: "Channel A"},
+		subscriptions: map[string]string{channelA: "Channel A", channelC: "Channel C"},
+		channelTable:  map[string]bool{channelA: true},
 		playlists: map[string]*fakePlaylist{
 			"IVPLexisting": {Title: "Mine", Description: "desc", Videos: []string{videoA}},
 			"PLpublic123":  {Title: "Public", Videos: []string{videoB, videoC}, VideoCount: 2, Author: "Channel B", AuthorID: channelB},
@@ -112,9 +115,18 @@ func (f *fakeInvidious) handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/auth/subscriptions", authed(func(w http.ResponseWriter, r *http.Request) {
 		out := []map[string]string{}
 		for id, name := range f.subscriptions {
-			out = append(out, map[string]string{"author": name, "authorId": id})
+			if f.channelTable[id] {
+				out = append(out, map[string]string{"author": name, "authorId": id})
+			}
 		}
 		writeJSON(w, http.StatusOK, out)
+	}))
+	mux.HandleFunc("GET /api/v1/auth/export/invidious", authed(func(w http.ResponseWriter, r *http.Request) {
+		ids := []string{}
+		for id := range f.subscriptions {
+			ids = append(ids, id)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"subscriptions": ids})
 	}))
 	mux.HandleFunc("POST /api/v1/auth/subscriptions/{id}", authed(func(w http.ResponseWriter, r *http.Request) {
 		f.subscriptions[r.PathValue("id")] = "Channel " + r.PathValue("id")[2:3]
@@ -364,7 +376,14 @@ func TestSyncFlow(t *testing.T) {
 	if status := client.do(http.MethodGet, "/v1/subscriptions/", nil, &subscriptions); status != http.StatusOK {
 		t.Fatalf("subscriptions status %d", status)
 	}
-	if len(subscriptions) != 1 || subscriptions[0].ID != channelA || subscriptions[0].Avatar == nil || !subscriptions[0].Verified {
+	if len(subscriptions) != 2 {
+		t.Fatalf("subscriptions %+v", subscriptions)
+	}
+	byID := map[string]syncChannel{}
+	for _, sub := range subscriptions {
+		byID[sub.ID] = sub
+	}
+	if byID[channelA].Avatar == nil || !byID[channelA].Verified || byID[channelC].Name == "" || byID[channelC].Avatar == nil || !byID[channelC].Verified {
 		t.Fatalf("subscriptions %+v", subscriptions)
 	}
 
@@ -519,7 +538,7 @@ func TestPipedFlow(t *testing.T) {
 	client.token = login.Token
 
 	var subscriptions []map[string]any
-	if status := client.do(http.MethodGet, "/subscriptions", nil, &subscriptions); status != http.StatusOK || len(subscriptions) != 1 || subscriptions[0]["url"] != "/channel/"+channelA {
+	if status := client.do(http.MethodGet, "/subscriptions", nil, &subscriptions); status != http.StatusOK || len(subscriptions) != 2 {
 		t.Fatalf("piped subscriptions status %d %+v", status, subscriptions)
 	}
 	var feed []map[string]any

@@ -228,12 +228,37 @@ type invFeedVideo struct {
 }
 
 func (c *InvidiousClient) Subscriptions(sid string) ([]invSubscription, error) {
-	var subscriptions []invSubscription
-	err := c.getJSON(sid, "/api/v1/auth/subscriptions", &subscriptions)
-	if subscriptions == nil {
-		subscriptions = []invSubscription{}
+	var known []invSubscription
+	if err := c.getJSON(sid, "/api/v1/auth/subscriptions", &known); err != nil {
+		return nil, err
 	}
-	return subscriptions, err
+	var exported struct {
+		Subscriptions []string `json:"subscriptions"`
+	}
+	if err := c.getJSON(sid, "/api/v1/auth/export/invidious", &exported); err != nil || len(exported.Subscriptions) == 0 {
+		if known == nil {
+			known = []invSubscription{}
+		}
+		return known, nil
+	}
+	byID := map[string]invSubscription{}
+	for _, sub := range known {
+		byID[sub.AuthorID] = sub
+	}
+	subscriptions := make([]invSubscription, 0, len(exported.Subscriptions))
+	seen := map[string]bool{}
+	for _, id := range exported.Subscriptions {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if sub, ok := byID[id]; ok {
+			subscriptions = append(subscriptions, sub)
+		} else {
+			subscriptions = append(subscriptions, invSubscription{AuthorID: id})
+		}
+	}
+	return subscriptions, nil
 }
 
 func (c *InvidiousClient) Playlists(sid string) ([]invPlaylist, error) {
