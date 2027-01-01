@@ -1,11 +1,19 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
+
+var pipedPlaylistIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 func (s *Server) pipedLogin(w http.ResponseWriter, r *http.Request) {
 	if token, ok := s.login(w, r, false); ok {
@@ -222,6 +230,78 @@ type editPlaylistRequest struct {
 	Name        string   `json:"name"`
 }
 
+func (s *Server) pipedPlaylistID(sess session, playlistID string) string {
+	mac := hmac.New(sha256.New, []byte(s.cfg.SecretKey))
+	mac.Write([]byte("piped-playlist:"))
+	mac.Write([]byte(sess.UserKey))
+	mac.Write([]byte{0})
+	mac.Write([]byte(playlistID))
+	sum := mac.Sum(nil)
+	sum[6] = (sum[6] & 0x0f) | 0x40
+	sum[8] = (sum[8] & 0x3f) | 0x80
+	encoded := hex.EncodeToString(sum[:16])
+	return fmt.Sprintf("%s-%s-%s-%s-%s", encoded[0:8], encoded[8:12], encoded[12:16], encoded[16:20], encoded[20:32])
+}
+
+func (s *Server) resolvePipedPlaylistID(sess session, id string) string {
+	if pipedPlaylistIDPattern.MatchString(id) {
+		if snapshot, ok := s.store.PipedPlaylist(strings.ToLower(id)); ok && snapshot.Owner == sess.UserKey {
+			return snapshot.PlaylistID
+		}
+	}
+	return id
+}
+
+func (s *Server) cachePipedPlaylist(sess session, playlist invPlaylist) string {
+	id := s.pipedPlaylistID(sess, playlist.PlaylistID)
+	uploader := ""
+	uploaderURL := ""
+	if playlist.AuthorID != "" {
+		uploader = playlist.Author
+		uploaderURL = "/channel/" + playlist.AuthorID
+	}
+	s.store.PutPipedPlaylist(id, PipedPlaylistSnapshot{
+		Owner:          sess.UserKey,
+		PlaylistID:     playlist.PlaylistID,
+		Name:           playlist.Title,
+		Description:    playlist.Description,
+		ThumbnailURL:   s.playlistThumbnail(sess.UserKey, playlist),
+		Uploader:       uploader,
+		UploaderURL:    uploaderURL,
+		UploaderAvatar: absolutize(s.inv.base, pickThumbnail(playlist.AuthorThumbnails, 176)),
+		VideoCount:     playlist.VideoCount,
+		Videos:         s.playlistVideosToSync(playlist),
+		Updated:        time.Now().Unix(),
+	})
+	return id
+}
+
+func (s *Server) refreshPipedPlaylist(sess session, playlistID string) string {
+	if playlist, err := s.inv.Playlist(sess.SID, playlistID); err == nil {
+		return s.cachePipedPlaylist(sess, playlist)
+	}
+	return s.pipedPlaylistID(sess, playlistID)
+}
+
+func pipedPlaylistResponse(name, description, thumbnail, uploader, uploaderURL, uploaderAvatar string, videoCount int64, videos []syncVideo) map[string]any {
+	streams := make([]map[string]any, 0, len(videos))
+	for _, video := range videos {
+		streams = append(streams, streamItem(video, -1, false))
+	}
+	return map[string]any{
+		"name":           name,
+		"description":    description,
+		"thumbnailUrl":   stringPtr(thumbnail),
+		"bannerUrl":      nil,
+		"nextpage":       nil,
+		"uploader":       uploader,
+		"uploaderUrl":    stringPtr(uploaderURL),
+		"uploaderAvatar": stringPtr(uploaderAvatar),
+		"videos":         videoCount,
+		"relatedStreams": streams,
+	}
+}
+
 func (s *Server) pipedGetPlaylists(w http.ResponseWriter, r *http.Request) {
 	sess := sessionFrom(r)
 	own, _, err := s.ownPlaylists(sess)
@@ -229,11 +309,23 @@ func (s *Server) pipedGetPlaylists(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, err)
 		return
 	}
-	out := make([]map[string]any, 0, len(own))
-	for _, playlist := range own {
+	ids := make([]string, len(own))
+	byID := map[string]invPlaylist{}
+	for i, playlist := range own {
+		ids[i] = playlist.PlaylistID
+		byID[playlist.PlaylistID] = playlist
+	}
+	full := parallelMap(s.cfg.MetadataWorkers, ids, func(id string) invPlaylist {
+		if fetched, err := s.inv.Playlist(sess.SID, id); err == nil {
+			return fetched
+		}
+		return byID[id]
+	})
+	out := make([]map[string]any, 0, len(full))
+	for _, playlist := range full {
 		sync := s.playlistToSync(sess.UserKey, playlist)
 		out = append(out, map[string]any{
-			"id":               sync.ID,
+			"id":               s.cachePipedPlaylist(sess, playlist),
 			"name":             sync.Title,
 			"shortDescription": sync.Description,
 			"thumbnail":        sync.ThumbnailURL,
@@ -244,36 +336,62 @@ func (s *Server) pipedGetPlaylists(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pipedGetPlaylist(w http.ResponseWriter, r *http.Request) {
-	sess := sessionFrom(r)
-	playlist, err := s.inv.Playlist(sess.SID, r.PathValue("playlist_id"))
+	id := r.PathValue("playlist_id")
+	token := r.Header.Get("Authorization")
+	if token == "" {
+		if cookie, err := r.Cookie("Authorization"); err == nil {
+			token = cookie.Value
+		}
+	}
+	if token == "" {
+		token = r.URL.Query().Get("authToken")
+	}
+	if token != "" {
+		if sess, err := s.auth.verify(token); err == nil {
+			playlist, err := s.inv.Playlist(sess.SID, s.resolvePipedPlaylistID(sess, id))
+			if err != nil {
+				fail(w, r, err)
+				return
+			}
+			s.cachePipedPlaylist(sess, playlist)
+			uploader := ""
+			uploaderURL := ""
+			if playlist.AuthorID != "" {
+				uploader = playlist.Author
+				uploaderURL = "/channel/" + playlist.AuthorID
+			}
+			writeJSON(w, http.StatusOK, pipedPlaylistResponse(
+				playlist.Title, playlist.Description, s.playlistThumbnail(sess.UserKey, playlist),
+				uploader, uploaderURL, absolutize(s.inv.base, pickThumbnail(playlist.AuthorThumbnails, 176)),
+				playlist.VideoCount, s.playlistVideosToSync(playlist),
+			))
+			return
+		}
+	}
+	if snapshot, ok := s.store.PipedPlaylist(strings.ToLower(id)); ok {
+		writeJSON(w, http.StatusOK, pipedPlaylistResponse(
+			snapshot.Name, snapshot.Description, snapshot.ThumbnailURL,
+			snapshot.Uploader, snapshot.UploaderURL, snapshot.UploaderAvatar,
+			snapshot.VideoCount, snapshot.Videos,
+		))
+		return
+	}
+	playlist, err := s.inv.Playlist("", id)
 	if err != nil {
 		fail(w, r, err)
 		return
 	}
-	videos := s.playlistVideosToSync(playlist)
-	streams := make([]map[string]any, 0, len(videos))
-	for _, video := range videos {
-		streams = append(streams, streamItem(video, -1, false))
-	}
-	var uploaderURL *string
 	uploader := ""
+	uploaderURL := ""
 	if playlist.AuthorID != "" {
-		value := "/channel/" + playlist.AuthorID
-		uploaderURL = &value
 		uploader = playlist.Author
+		uploaderURL = "/channel/" + playlist.AuthorID
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"name":           playlist.Title,
-		"description":    playlist.Description,
-		"thumbnailUrl":   stringPtr(s.playlistThumbnail(sess.UserKey, playlist)),
-		"bannerUrl":      nil,
-		"nextpage":       nil,
-		"uploader":       uploader,
-		"uploaderUrl":    uploaderURL,
-		"uploaderAvatar": stringPtr(absolutize(s.inv.base, pickThumbnail(playlist.AuthorThumbnails, 176))),
-		"videos":         playlist.VideoCount,
-		"relatedStreams": streams,
-	})
+	writeJSON(w, http.StatusOK, pipedPlaylistResponse(
+		playlist.Title, playlist.Description, absolutize(s.inv.base, playlist.PlaylistThumbnail),
+		uploader, uploaderURL, absolutize(s.inv.base, pickThumbnail(playlist.AuthorThumbnails, 176)),
+		playlist.VideoCount, s.playlistVideosToSync(playlist),
+	))
 }
 
 func (s *Server) pipedCreatePlaylist(w http.ResponseWriter, r *http.Request) {
@@ -288,7 +406,7 @@ func (s *Server) pipedCreatePlaylist(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"playlistId": playlist.PlaylistID})
+	writeJSON(w, http.StatusOK, map[string]any{"playlistId": s.refreshPipedPlaylist(sess, playlist.PlaylistID)})
 }
 
 func (s *Server) pipedRenamePlaylist(w http.ResponseWriter, r *http.Request) {
@@ -298,10 +416,12 @@ func (s *Server) pipedRenamePlaylist(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "playlistId and newName are required")
 		return
 	}
-	if _, _, err := s.inv.do(sess.SID, http.MethodPatch, "/api/v1/auth/playlists/"+url.PathEscape(req.PlaylistID), map[string]string{"title": req.NewName}); err != nil {
+	playlistID := s.resolvePipedPlaylistID(sess, req.PlaylistID)
+	if _, _, err := s.inv.do(sess.SID, http.MethodPatch, "/api/v1/auth/playlists/"+url.PathEscape(playlistID), map[string]string{"title": req.NewName}); err != nil {
 		fail(w, r, err)
 		return
 	}
+	s.refreshPipedPlaylist(sess, playlistID)
 	pipedOK(w)
 }
 
@@ -312,10 +432,12 @@ func (s *Server) pipedPlaylistDescription(w http.ResponseWriter, r *http.Request
 		writeError(w, r, http.StatusBadRequest, "playlistId and description are required")
 		return
 	}
-	if _, _, err := s.inv.do(sess.SID, http.MethodPatch, "/api/v1/auth/playlists/"+url.PathEscape(req.PlaylistID), map[string]string{"description": *req.Description}); err != nil {
+	playlistID := s.resolvePipedPlaylistID(sess, req.PlaylistID)
+	if _, _, err := s.inv.do(sess.SID, http.MethodPatch, "/api/v1/auth/playlists/"+url.PathEscape(playlistID), map[string]string{"description": *req.Description}); err != nil {
 		fail(w, r, err)
 		return
 	}
+	s.refreshPipedPlaylist(sess, playlistID)
 	pipedOK(w)
 }
 
@@ -326,10 +448,12 @@ func (s *Server) pipedDeletePlaylist(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "playlistId is required")
 		return
 	}
-	if _, _, err := s.inv.do(sess.SID, http.MethodDelete, "/api/v1/auth/playlists/"+url.PathEscape(req.PlaylistID), nil); err != nil {
+	playlistID := s.resolvePipedPlaylistID(sess, req.PlaylistID)
+	if _, _, err := s.inv.do(sess.SID, http.MethodDelete, "/api/v1/auth/playlists/"+url.PathEscape(playlistID), nil); err != nil {
 		fail(w, r, err)
 		return
 	}
+	s.store.DeletePipedPlaylist(s.pipedPlaylistID(sess, playlistID))
 	pipedOK(w)
 }
 
@@ -348,10 +472,12 @@ func (s *Server) pipedAddToPlaylist(w http.ResponseWriter, r *http.Request) {
 	for i, id := range ids {
 		videos[i] = syncVideo{ID: id}
 	}
-	if err := s.addVideosToPlaylist(sess, req.PlaylistID, videos); err != nil {
+	playlistID := s.resolvePipedPlaylistID(sess, req.PlaylistID)
+	if err := s.addVideosToPlaylist(sess, playlistID, videos); err != nil {
 		fail(w, r, err)
 		return
 	}
+	s.refreshPipedPlaylist(sess, playlistID)
 	pipedOK(w)
 }
 
@@ -366,10 +492,12 @@ func (s *Server) pipedRemoveFromPlaylist(w http.ResponseWriter, r *http.Request)
 	if req.Index != nil {
 		index = *req.Index
 	}
-	if err := s.removeVideoFromPlaylist(sess, req.PlaylistID, req.VideoID, index); err != nil {
+	playlistID := s.resolvePipedPlaylistID(sess, req.PlaylistID)
+	if err := s.removeVideoFromPlaylist(sess, playlistID, req.VideoID, index); err != nil {
 		fail(w, r, err)
 		return
 	}
+	s.refreshPipedPlaylist(sess, playlistID)
 	pipedOK(w)
 }
 
@@ -380,7 +508,7 @@ func (s *Server) pipedClonePlaylist(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "playlistId is required")
 		return
 	}
-	source, err := s.inv.Playlist(sess.SID, req.PlaylistID)
+	source, err := s.inv.Playlist(sess.SID, s.resolvePipedPlaylistID(sess, req.PlaylistID))
 	if err != nil {
 		fail(w, r, err)
 		return
@@ -394,5 +522,5 @@ func (s *Server) pipedClonePlaylist(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"playlistId": created.PlaylistID})
+	writeJSON(w, http.StatusOK, map[string]any{"playlistId": s.refreshPipedPlaylist(sess, created.PlaylistID)})
 }

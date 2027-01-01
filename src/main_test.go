@@ -549,12 +549,26 @@ func TestPipedFlow(t *testing.T) {
 	if status := client.do(http.MethodGet, "/user/playlists", nil, &playlists); status != http.StatusOK || len(playlists) != 1 {
 		t.Fatalf("piped playlists status %d %+v", status, playlists)
 	}
+	listedID, _ := playlists[0]["id"].(string)
+	if !pipedPlaylistIDPattern.MatchString(listedID) {
+		t.Fatalf("piped playlist id is not a UUID: %q", listedID)
+	}
+	token := client.token
+	client.token = ""
+	var listed map[string]any
+	if status := client.do(http.MethodGet, "/playlists/"+listedID, nil, &listed); status != http.StatusOK {
+		t.Fatalf("piped view listed playlist without token status %d", status)
+	}
+	if streams, _ := listed["relatedStreams"].([]any); len(streams) != 1 {
+		t.Fatalf("piped listed playlist streams %+v", listed)
+	}
+	client.token = token
 	var created map[string]any
 	if status := client.do(http.MethodPost, "/user/playlists/create", map[string]string{"name": "Piped list"}, &created); status != http.StatusOK {
 		t.Fatalf("piped create status %d", status)
 	}
 	playlistID, _ := created["playlistId"].(string)
-	if playlistID == "" {
+	if !pipedPlaylistIDPattern.MatchString(playlistID) {
 		t.Fatalf("piped create %+v", created)
 	}
 	add := map[string]any{"playlistId": playlistID, "videoIds": []string{videoB, videoC}}
@@ -565,10 +579,12 @@ func TestPipedFlow(t *testing.T) {
 	if status := client.do(http.MethodPost, "/user/playlists/remove", remove, nil); status != http.StatusOK {
 		t.Fatalf("piped remove status %d", status)
 	}
+	client.token = ""
 	var playlist map[string]any
 	if status := client.do(http.MethodGet, "/playlists/"+playlistID, nil, &playlist); status != http.StatusOK {
-		t.Fatalf("piped get playlist status %d", status)
+		t.Fatalf("piped get playlist without token status %d", status)
 	}
+	client.token = token
 	streams, _ := playlist["relatedStreams"].([]any)
 	if len(streams) != 1 {
 		t.Fatalf("piped playlist streams %+v", playlist)

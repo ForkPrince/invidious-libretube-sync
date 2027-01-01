@@ -55,11 +55,26 @@ type UserData struct {
 	PlaylistThumbnails map[string]string       `json:"playlist_thumbnails,omitempty"`
 }
 
+type PipedPlaylistSnapshot struct {
+	Owner          string      `json:"owner"`
+	PlaylistID     string      `json:"playlist_id"`
+	Name           string      `json:"name"`
+	Description    string      `json:"description"`
+	ThumbnailURL   string      `json:"thumbnail_url,omitempty"`
+	Uploader       string      `json:"uploader,omitempty"`
+	UploaderURL    string      `json:"uploader_url,omitempty"`
+	UploaderAvatar string      `json:"uploader_avatar,omitempty"`
+	VideoCount     int64       `json:"video_count"`
+	Videos         []syncVideo `json:"videos"`
+	Updated        int64       `json:"updated,omitempty"`
+}
+
 type storeData struct {
-	Users     map[string]*UserData    `json:"users"`
-	Channels  map[string]ChannelMeta  `json:"channels"`
-	Videos    map[string]VideoMeta    `json:"videos"`
-	Playlists map[string]PlaylistMeta `json:"playlists"`
+	Users          map[string]*UserData             `json:"users"`
+	Channels       map[string]ChannelMeta           `json:"channels"`
+	Videos         map[string]VideoMeta             `json:"videos"`
+	Playlists      map[string]PlaylistMeta          `json:"playlists"`
+	PipedPlaylists map[string]PipedPlaylistSnapshot `json:"piped_playlists,omitempty"`
 }
 
 type Store struct {
@@ -71,10 +86,11 @@ type Store struct {
 func OpenStore(path string) (*Store, error) {
 	store := &Store{path: path}
 	store.data = storeData{
-		Users:     map[string]*UserData{},
-		Channels:  map[string]ChannelMeta{},
-		Videos:    map[string]VideoMeta{},
-		Playlists: map[string]PlaylistMeta{},
+		Users:          map[string]*UserData{},
+		Channels:       map[string]ChannelMeta{},
+		Videos:         map[string]VideoMeta{},
+		Playlists:      map[string]PlaylistMeta{},
+		PipedPlaylists: map[string]PipedPlaylistSnapshot{},
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -99,6 +115,9 @@ func OpenStore(path string) (*Store, error) {
 	}
 	if store.data.Playlists == nil {
 		store.data.Playlists = map[string]PlaylistMeta{}
+	}
+	if store.data.PipedPlaylists == nil {
+		store.data.PipedPlaylists = map[string]PipedPlaylistSnapshot{}
 	}
 	return store, nil
 }
@@ -245,6 +264,29 @@ func (s *Store) PutPlaylist(meta PlaylistMeta) {
 	meta.Updated = time.Now().Unix()
 	_ = s.Update(func(data *storeData) error {
 		data.Playlists[meta.ID] = meta
+		return nil
+	})
+}
+func (s *Store) PipedPlaylist(id string) (PipedPlaylistSnapshot, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snapshot, ok := s.data.PipedPlaylists[id]
+	return snapshot, ok
+}
+
+func (s *Store) PutPipedPlaylist(id string, snapshot PipedPlaylistSnapshot) {
+	_ = s.Update(func(data *storeData) error {
+		if data.PipedPlaylists == nil {
+			data.PipedPlaylists = map[string]PipedPlaylistSnapshot{}
+		}
+		data.PipedPlaylists[id] = snapshot
+		return nil
+	})
+}
+
+func (s *Store) DeletePipedPlaylist(id string) {
+	_ = s.Update(func(data *storeData) error {
+		delete(data.PipedPlaylists, id)
 		return nil
 	})
 }

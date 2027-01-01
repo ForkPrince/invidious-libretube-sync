@@ -221,7 +221,7 @@ func (s *Server) handler() http.Handler {
 	mux.Handle("POST /user/playlists/delete", s.requireAuth(s.pipedDeletePlaylist))
 	mux.Handle("POST /user/playlists/add", s.requireAuth(s.pipedAddToPlaylist))
 	mux.Handle("POST /user/playlists/remove", s.requireAuth(s.pipedRemoveFromPlaylist))
-	mux.Handle("GET /playlists/{playlist_id}", s.requireAuth(s.pipedGetPlaylist))
+	mux.HandleFunc("GET /playlists/{playlist_id}", s.pipedGetPlaylist)
 
 	var handler http.Handler = mux
 	if s.cfg.BasePath != "" {
