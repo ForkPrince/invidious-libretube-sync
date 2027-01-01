@@ -1,0 +1,15 @@
+services:
+  invidious-libretube-sync:
+    build: .
+    container_name: invidious-libretube-sync
+    restart: unless-stopped
+    environment:
+      INVIDIOUS_URL: https://invidious.example.com
+      ALLOW_REGISTRATION: "false"
+    ports:
+      - "8080:8080"
+    volumes:
+      - sync-data:/data
+
+volumes:
+  sync-data:
